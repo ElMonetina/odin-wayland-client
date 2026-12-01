@@ -16,4 +16,5 @@
 !scanner/**
 !vulkan_integration/
 !vulkan_integration/**
+!scanner.py
 !README.md
