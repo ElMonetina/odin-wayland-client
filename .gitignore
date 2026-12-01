@@ -1,6 +1,9 @@
 *
 !.gitignore
 !build.sh
+!client/
+!client/**/
+!client/**/*.odin
 !wayland/
 !wayland/**/
 !wayland/**/*.odin
@@ -9,6 +12,9 @@
 !example/
 !example/**/
 !example/**/*.odin
+!scanner/
+!scanner/**
 !vulkan_integration/
 !vulkan_integration/**
+!scanner.py
 !README.md
