@@ -1,251 +1,190 @@
 package client
 
-import "core:strconv"
-import "base:runtime"
-import "core:os"
-import "core:strings"
 import "core:sys/linux"
-import "util"
-import wl "wayland"
+import "core:c/libc"
+import "core:mem"
+import "core:strconv"
+import "core:strings"
 
-Client :: struct {
-	wayland_socket:       linux.Fd,
-	requests_byte_buffer: [dynamic]byte,
-	outgoing_fds:         [dynamic; 28]linux.Fd,
-	events_byte_buffer:   [dynamic]byte,
-	events_read_pos:      int,
-	incoming_fds:         [dynamic; 28]linux.Fd,
-	id_to_interface:      map[u32]string, // needs sync for threading
-	next_id:              u32, // needs atomic add
-	polling_error:        Error,
+Connection :: struct {
+	socket: linux.Fd,
+	blocking: bool,
+	req_buf: [dynamic]byte,
+	ev_buf:  [dynamic]byte,
+	ev_idx: int,
+	polling_error: Error,
+	out_fds, in_fds: [dynamic; 28]linux.Fd,
+	object_id: u32,
+	ids_free_list: [dynamic]u32,
+	id_to_interface: map[u32]string,
 }
 
-WAYLAND_HEADER_SIZE :: 8
-WAYLAND_BUFFER_LEN  :: 4096
-
-Error :: union #shared_nil {
-	linux.Errno,
-	runtime.Allocator_Error,
-	Connection_Error,
-}
-
-Connection_Error :: enum {
-	None,
-	Wayland_Not_Present,
-	Closed,
-}
-
-create :: proc(allocator := context.allocator, temp_allocator := context.temp_allocator) -> (client: Client, err: Error) {
-	client.requests_byte_buffer = make([dynamic]byte, 0, WAYLAND_BUFFER_LEN, allocator) or_return
-	client.events_byte_buffer   = make([dynamic]byte, 0, 4 * WAYLAND_BUFFER_LEN, allocator) or_return
-	client.id_to_interface      = make(map[u32]string, allocator)
-	client.wayland_socket       = connect(temp_allocator) or_return
-	client.id_to_interface[u32(wl.display)] = wl.DISPLAY_INTERFACE
-	client.next_id = 1
-	return
-}
-
-connect :: proc(allocator := context.temp_allocator) -> (wayland_socket: linux.Fd, err: Error) {
-	wayland_socket = linux.socket(.UNIX, .STREAM, {}, .HOPOPT) or_return
-	sock_string := os.get_env("WAYLAND_SOCKET", allocator)
+connect :: proc(allocator: mem.Allocator, blocking_connection := false) -> (conn: ^Connection, err: Error) {
+	conn = new(Connection, allocator) or_return
+	conn.blocking = blocking_connection
+	conn.object_id = 1
+	conn.req_buf = make([dynamic]byte, allocator) or_return
+	conn.ev_buf  = make([dynamic]byte, allocator) or_return
+	conn.ids_free_list = make([dynamic]u32, allocator) or_return
+	conn.id_to_interface = make(map[u32]string, allocator)
+	conn.id_to_interface[1] = "wl_display"
+	if conn.blocking {
+		conn.socket = linux.socket(.UNIX, .STREAM, {}, .HOPOPT) or_return
+	} else {
+		conn.socket = linux.socket(.UNIX, .STREAM, {.NONBLOCK}, .HOPOPT) or_return
+	}
+	sock_string := libc.getenv("WAYLAND_SOCKET")
 	if sock_string != "" {
-		fd, _ := strconv.parse_int(sock_string)
-		wayland_socket = linux.Fd(fd)
+		fd, _ := strconv.parse_int(string(sock_string))
+		conn.socket = linux.Fd(fd)
 		return
 	}
 	addr: linux.Sock_Addr_Un
 	addr.sun_family = .UNIX
-	xdg_runtime_dir := os.get_env("XDG_RUNTIME_DIR", allocator)
-	wayland_display := os.get_env("WAYLAND_DISPLAY", allocator)
+	xdg_runtime_dir := string(libc.getenv("XDG_RUNTIME_DIR"))
+	wayland_display := string(libc.getenv("WAYLAND_DISPLAY"))
 	if wayland_display == "" {
 		wayland_display = "wayland-0"
 	}
-
 	socket_path       := strings.concatenate({xdg_runtime_dir, "/", wayland_display}, allocator) or_return
 	socket_path_bytes := transmute([]u8)socket_path
 	copy(addr.sun_path[:], socket_path_bytes)
-	linux.connect(wayland_socket, &addr) or_return
+	linux.connect(conn.socket, &addr) or_return
 	return
 }
 
-destroy :: proc(client: ^Client) -> Error {
-	for fd in client.incoming_fds {
+disconnect :: proc(connection: ^Connection) -> Error {
+	for fd in connection.in_fds {
 		linux.close(fd) or_return
 	}
-	delete(client.requests_byte_buffer) or_return
-	delete(client.events_byte_buffer)   or_return
-	delete(client.id_to_interface)      or_return
-	disconnect(client.wayland_socket)   or_return
+	linux.close(connection.socket)   or_return
+	delete(connection.req_buf)       or_return
+	delete(connection.ev_buf)        or_return
+	delete(connection.ids_free_list) or_return
 	return nil
 }
 
-disconnect :: proc(socket: linux.Fd) -> linux.Errno {
-	linux.close(socket) or_return
-	return .NONE
-}
-
-roundtrip :: proc(client: ^Client, block_on_read := true) -> Error {
-	for {
-		send_err := send(client)
-		if send_err != .NONE {
-			return send_err
-		}
-		if send_err == .EINTR {
-			continue
-		}
-		break
-	}
-	for {
-		read_err := read(client) if block_on_read else read_pending(client)
-		if read_err != nil && read_err != .EINTR {
-			return read_err
-		}
-		if read_err == .EINTR {
-			continue
-		}
-		break
-	}
-	return nil
-}
-
-send :: proc(client: ^Client) -> linux.Errno {
+flush :: proc(connection: ^Connection) -> linux.Errno {
 	hdr: linux.Msg_Hdr
 	control: [128]byte
-	hdr.iov = {{base = raw_data(client.requests_byte_buffer), len = len(client.requests_byte_buffer)}}
-	if len(client.outgoing_fds) > 0 {
-		hdr.control = control[:util.CMSG_SPACE(uint(len(client.outgoing_fds) * size_of(linux.Fd)))]
-		cmsg      := (^util.Cmsghdr)(&control[0])
-		cmsg.len   = util.CMSG_LEN(uint(len(client.outgoing_fds) * size_of(linux.Fd)))
+	hdr.iov = {{base = raw_data(connection.req_buf), len = len(connection.req_buf)}}
+	if len(connection.out_fds) > 0 {
+		hdr.control = control[:CMSG_SPACE(uint(len(connection.out_fds) * size_of(linux.Fd)))]
+		cmsg      := (^Cmsghdr)(&control[0])
+		cmsg.len   = CMSG_LEN(uint(len(connection.out_fds) * size_of(linux.Fd)))
 		cmsg.level = i32(linux.SOL_SOCKET)
-		cmsg.type  = util.SCM_RIGHTS
-		copy(([^]linux.Fd)(&control[size_of(util.Cmsghdr)])[:len(client.outgoing_fds)], client.outgoing_fds[:])
-		clear(&client.outgoing_fds)
+		cmsg.type  = SCM_RIGHTS
+		copy(([^]linux.Fd)(&control[size_of(Cmsghdr)])[:len(connection.out_fds)], connection.out_fds[:])
+		clear(&connection.out_fds)
 	}
-	linux.sendmsg(client.wayland_socket, &hdr, {.NOSIGNAL}) or_return
-	clear(&client.requests_byte_buffer)
+	linux.sendmsg(connection.socket, &hdr, {.NOSIGNAL}) or_return
+	clear(&connection.req_buf)
 	return .NONE
 }
 
-event_pending :: proc(client: ^Client) -> bool {
-	pfd := linux.Poll_Fd{
-		fd     = client.wayland_socket,
-		events = {.IN},
+poll_event :: proc(connection: ^Connection) -> (Event, bool) {
+	poll_fds := [1]linux.Poll_Fd {
+		{
+			fd = connection.socket,
+			events = {.IN},
+		},
 	}
-	linux.poll({pfd}, 0)
-	return .IN in pfd.revents
-}
+	timeout: i32 = connection.blocking ? -1 : 0
 
-read :: proc(client: ^Client) -> Error {
-	control: [128]byte
-	staging: [WAYLAND_BUFFER_LEN]byte
-	hdr := linux.Msg_Hdr {
-		iov     = {{base = &staging[0], len = len(staging)}},
-		control = control[:],
-	}
-	n := linux.recvmsg(client.wayland_socket, &hdr, {.CMSG_CLOEXEC}) or_return
-	if n == 0 {
-		return .Closed
-	}
-	if .CTRUNC in hdr.flags {
-		return .ENOBUFS
-	}
-	append(&client.events_byte_buffer, ..staging[:n]) or_return
-	control_start := uintptr(raw_data(hdr.control))
-	control_end   := control_start + uintptr(len(hdr.control))
-	recv_control_fds(control_start, control_end, &client.incoming_fds)
-	return nil
-}
-
-read_pending :: proc(client: ^Client) -> Error {
-	if event_pending(client) {
-		read(client) or_return
-	}
-	return nil
-}
-
-recv_control_fds :: proc(control_start, control_end: uintptr, fds: ^[dynamic; 28]linux.Fd) {
-	ptr := control_start
-	for ptr + size_of(util.Cmsghdr) <= control_end {
-		cmsg := (^util.Cmsghdr)(ptr)
-		if cmsg.level == i32(linux.SOL_SOCKET) && cmsg.type == util.SCM_RIGHTS {
-			n_fds := (cmsg.len - util.CMSG_ALIGN(size_of(util.Cmsghdr))) / size_of(linux.Fd)
-			src   := ([^]linux.Fd)(ptr + size_of(util.Cmsghdr))
-			append(fds, ..src[:n_fds])
-		}
-		ptr += uintptr(util.CMSG_ALIGN(cmsg.len))
-	}
-}
-
-poll_event :: proc(client: ^Client) -> (ev: Event, present: bool) {
-	client.polling_error = nil
-	read_pos := client.events_read_pos
-	if read_pos > WAYLAND_BUFFER_LEN {
-		remove_range(&client.events_byte_buffer, 0, read_pos)
-		read_pos = 0
-		client.events_read_pos = 0
-	}
 	for {
-		buf := client.events_byte_buffer
-		if read_pos + WAYLAND_HEADER_SIZE > len(buf) {
-			err := read_pending(client)
-			if polling_error_occured(err) {
-				client.polling_error = err
-				return
+		remaining := connection.ev_buf[connection.ev_idx:]
+		if len(remaining) >= 8 {
+			_, _, size, _ := read_header(remaining)
+			if int(size) < 8 {
+				return {}, false
 			}
-			if err == .EINTR {
-				continue
-			}
-			buf = client.events_byte_buffer // update the re-read buffer
-			if read_pos + WAYLAND_HEADER_SIZE > len(buf) {
-				return // still incomplete data
-			}
-		}
-		object_id, opcode, size, _ := util.read_header(buf[read_pos:])
-		if read_pos + int(size) > len(buf) {
-			err := read_pending(client)
-			if polling_error_occured(err) {
-				client.polling_error = err
-				return
-			}
-			if err == .EINTR {
-				continue
-			}
-			buf = client.events_byte_buffer
-			if read_pos + int(size) > len(buf) {
-				return
+			if int(size) <= len(remaining) {
+				ev, consumed := read(connection)
+				connection.ev_idx += consumed
+				if connection.ev_idx >= len(connection.ev_buf) {
+					connection.ev_idx = 0
+					clear(&connection.ev_buf)
+				}
+				return ev, true
 			}
 		}
-		interface, has := client.id_to_interface[object_id]
-		if !has {
-			read_pos += int(size)
-			continue // skip to next if object hasn't been bound
+
+		poll_n, poll_err := linux.poll(poll_fds[:], timeout)
+		if poll_err != .NONE && poll_err != .EAGAIN && poll_err != .EWOULDBLOCK {
+			connection.polling_error = poll_err
+			return {}, false
 		}
-		ev, err  := event_read(client, interface, object_id, opcode, buf[read_pos + WAYLAND_HEADER_SIZE:read_pos + int(size)], &client.incoming_fds)
-		if err != .None {
-			client.polling_error = err
-			return
+		if poll_n == 0 {
+			return {}, false
 		}
-		read_pos += int(size)
-		client.events_read_pos = read_pos
-		if ev != nil {
-			return ev, true
+		if !(.IN in poll_fds[0].revents) {
+			return {}, false
+		}
+
+		control: [128]byte
+		staging: [4096]byte
+		hdr := linux.Msg_Hdr {
+			iov = {{base = &staging[0], len = len(staging)}},
+			control = control[:],
+		}
+		recv_n, recv_err := linux.recvmsg(connection.socket, &hdr, {.CMSG_CLOEXEC})
+		if recv_err == .EAGAIN || recv_err == .EWOULDBLOCK {
+			return {}, false
+		}
+		if recv_err != .NONE {
+			connection.polling_error = recv_err
+			return {}, false
+		}
+		if recv_n == 0 {
+			// Orderly shutdown.
+			return {}, false
+		}
+		if .TRUNC in hdr.flags {
+			connection.polling_error = .Message_Truncated
+			return {}, false
+		}
+		if .CTRUNC in hdr.flags {
+			connection.polling_error = .Ancillary_Truncated
+			return {}, false
+		}
+		_, connection.polling_error = append(&connection.ev_buf, ..staging[:recv_n])
+		if connection.polling_error != nil {
+			return {}, false
+		}
+
+		control_start := uintptr(raw_data(hdr.control))
+		control_end   := control_start + uintptr(len(hdr.control))
+
+		ptr := control_start
+		for ptr + size_of(Cmsghdr) <= control_end {
+			cmsg := (^Cmsghdr)(ptr)
+			if cmsg.level == i32(linux.SOL_SOCKET) && cmsg.type == SCM_RIGHTS {
+				n_fds := (cmsg.len - CMSG_ALIGN(size_of(Cmsghdr))) / size_of(linux.Fd)
+				src   := ([^]linux.Fd)(ptr + size_of(Cmsghdr))
+				append(&connection.in_fds, ..src[:n_fds])
+			}
+			ptr += uintptr(CMSG_ALIGN(cmsg.len))
 		}
 	}
-	return {}, false
 }
 
-create_shm_file :: proc(size: i32) -> (shm: linux.Fd, data: []byte, err: linux.Errno) {
-	shm = linux.memfd_create("wayland-shm", {.CLOEXEC, .ALLOW_SEALING}) or_return
-	linux.ftruncate(shm, i64(size)) or_return
-	ptr := linux.mmap(0, uint(size), {.READ, .WRITE}, {.SHARED}, shm) or_return
-	data = ([^]byte)(ptr)[:size]
-	return
+delete_id :: proc(connection: ^Connection, id: u32) -> Error {
+	key, val := delete_key(&connection.id_to_interface, id)
+	if key != 0 {
+		append(&connection.ids_free_list, key) or_return
+	}
+	return nil
 }
 
-register_object :: proc(client: ^Client, id: u32, interface: string) {
-	client.id_to_interface[id] = interface
+Error :: union #shared_nil {
+	linux.Errno,
+	mem.Allocator_Error,
+	Protocol_Error,
 }
 
-polling_error_occured :: proc(err: Error) -> bool {
-	return (err == .Closed || err == .ECONNRESET || err == .ENOBUFS || err != runtime.Allocator_Error.None) && err != .EINTR
+Protocol_Error :: enum {
+	Message_Truncated,
+	Ancillary_Truncated,
 }
+
+polling_error :: #force_inline proc(connection: ^Connection) -> Error { return connection.polling_error }
