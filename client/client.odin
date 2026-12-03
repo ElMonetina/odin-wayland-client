@@ -57,10 +57,11 @@ disconnect :: proc(connection: ^Connection) -> Error {
 	for fd in connection.in_fds {
 		linux.close(fd) or_return
 	}
-	linux.close(connection.socket)   or_return
-	delete(connection.req_buf)       or_return
-	delete(connection.ev_buf)        or_return
-	delete(connection.ids_free_list) or_return
+	linux.close(connection.socket)     or_return
+	delete(connection.id_to_interface) or_return
+	delete(connection.req_buf)         or_return
+	delete(connection.ev_buf)          or_return
+	delete(connection.ids_free_list)   or_return
 	return nil
 }
 
