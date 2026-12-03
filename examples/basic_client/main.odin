@@ -14,8 +14,8 @@ main :: proc() {
 	defer _ = client.disconnect(conn)
 
 	registry := client.wl_display_get_registry(conn, client.wl_display)
-	sync_callback := client.wl_display_sync(conn, client.wl_display)
 
+	sync_callback := client.wl_display_sync(conn, client.wl_display)
 	if err := client.flush(conn); err != nil {
 		log.error(err)
 		return
