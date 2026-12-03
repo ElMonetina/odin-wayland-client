@@ -4,7 +4,7 @@ This is a native to Odin implementation of Wayland, an alternative to libwayland
 
 ## Overview
 
-As of the time of writing, only client side generation is supported. 
+As of the time of writing, only client side generation is supported.
 Vulkan integration is also provided (WIP), solving an [`interesting`](https://wayland-book.com/surfaces/dmabuf.html) problem.
 
 ### Client API Design
@@ -14,55 +14,77 @@ There are no callbacks! The user simply queues requests to the server an polls o
 ```Odin
 package main
 
-import client "wayland/client" // Client glue code and helpers
-import wl "wayland/client/wayland" // The generated protocol code
-import xdg "wayland/client/xdg/"
+import "client"
+import "core:log"
 
 main :: proc() {
-	client, _ := client.create()
-	defer client.destroy(&client)
+	context.logger = log.create_console_logger()
 
-	get_registry := wl.Display_Get_Registry_Request{
-		display = wl.display // This is a special case, since wl_display is a global object id.
+	conn, conn_err := client.connect(context.allocator)
+	if conn_err != nil {
+		log.error("connect:", conn_err)
+		return
 	}
-	wl_registry := client.request_queue(&client, get_registry)
+	defer _ = client.disconnect(conn)
 
-	client.roundtrip(&client)
-	free_all(context.temp_allocator) // Very important!!! Always call before poll_event()
-	for ev in client.poll_event(&client) {
-		#partial switch ev {
-		case wl.Registry_Global:
-			switch ev.interface {
-			case wl.COMPOSITOR_INTERFACE:
-				wl_compositor := client.bind_compositor(&client, wl_registry, ev) or_return
-			case wl.SHM_INTERFACE:
-				wl_shm := client.bind_shm(&client, wl_registry, ev) or_return
-			case xdg.WM_BASE_INTERFACE:
-				xdg_wm_base := client.bind_wm_base(&client, wl_registry, ev) or_return
+	registry := client.wl_display_get_registry(conn, client.wl_display)
+	sync_callback := client.wl_display_sync(conn, client.wl_display)
+
+	if err := client.flush(conn); err != nil {
+		log.error(err)
+		return
+	}
+
+	compositor: client.Wl_Compositor
+
+	synced: bool
+	for !synced {
+		for event in client.poll_event(conn) {
+			#partial switch e in event {
+			case client.Wl_Callback_Done:
+				if e.wl_callback == sync_callback {
+					synced = true
+					break
+				}
+			case client.Wl_Display_Delete_Id:
+				client.delete_id(conn, e.id)
+			case client.Wl_Display_Error:
+				log.error("display error:", e.object_id, e.code, e.message)
+				return
+			case client.Wl_Registry_Global:
+				switch e.interface {
+				case "wl_compositor":
+					compositor = client.Wl_Compositor(client.wl_registry_bind(conn, registry, e.name, e.interface, e.version))
+				}
 			}
 		}
+		if err := client.polling_error(conn); err != nil {
+			log.error(err)
+			return
+		}
 	}
+	log.debug(compositor)
 }
 ```
 
-- `create()`: Creates a connection with the running wayland server as well as initializing
- a state that is returned top the user.
-- `request_queue(client, req)`: Queues the request data straight into the client's internal buffer, the procedure is 
-essentially a big type switcher on `req`. This allows for a very straight forward surface API, 
-initialize a `*_Request` struct and pass it to the proc.
-- `roundtrip()`: Sends all buffered request data and reads all incoming event data.
-- `poll_event()`: returns a single event if present, exits when no more events can be parsed.
+- `connect()`: Connects to the wayland server. By default the connection is non-blocking, if otherwise is desired, true can be passed and a blocking socket will be created.
+- `disconnect()`: frees the allocated connection memory.
+- `poll_event()`: loops over the received events, it will block if the socket is created blocking.
+- `delete_id()`: frees an internally allocated id, making it ready to be reused.
+- `polling_error()`: if any error occurred during polling, `poll_event()` will return early and the error will be returned by this procedure.
 
 ### The generator
 
-`generator.py` is written by an LLM slave, because I couldn't be bothered. I will write a proper
-executable file in the future.
+To generate the code from the wayland xmls, run `generator.py` in a directory with a `protocol/` directory containing the specification files. If you want to alter the package name to generate the code in the same directory as your other code, you can change the `package_name` in the generator script itself.
 
-For now its quite dumb, it needs to be run where `client.odin` is, takes a directory as a single 
-argument and generates the protocols in their own directory. It is important to run it with all needed xml files, If one or more is ever removed or added the generator must be re-run.
+Previously I thought that rewriting the generator in Odin would be the best idea, I don't anymore. I just rewrote it from scratch replacing the old LLM generated one.
+
+### Examples
+
+To run an example first run the generator, then odin run {the example}.
 
 ### The **interesting** problem
 
-Using vulkan without libwayland is a pain, the Swapchain extension expects the use of 
+Using vulkan without libwayland is a pain, the Swapchain extension expects the use of
 libwayland's wl_surface, which I don't have. So TL:DR I had to implement my own swapchain, the initial
 support is there, but it's still WIP and needs a lot of testing.
