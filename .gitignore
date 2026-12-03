@@ -2,6 +2,7 @@
 !.gitignore
 !client/
 !client/client.odin
+!client/event.odin
 !client/vulkan_integration/
 !client/vulkan_integration/vulkan_integration.odin
 !client/util.odin
