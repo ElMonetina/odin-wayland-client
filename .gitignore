@@ -11,4 +11,3 @@
 !examples/
 !examples/**/**
 !README.md
-__pycache__/
